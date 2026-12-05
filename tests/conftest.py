@@ -74,7 +74,6 @@ def factory(monkeypatch):
     from nl_ltpdu_v3 import (
         EFFECT_ID_MAX,
         NativeSessionError,
-        _CREDENTIAL_PREFIX,
         _parse_effect,
         build_effect_v2,
         color_temperature_range,
@@ -82,7 +81,6 @@ def factory(monkeypatch):
     )
     modern.EFFECT_ID_MAX = EFFECT_ID_MAX
     modern.NativeSessionError = NativeSessionError
-    modern._CREDENTIAL_PREFIX = _CREDENTIAL_PREFIX
     modern._parse_effect = _parse_effect
     modern.build_effect_v2 = build_effect_v2
     modern.color_temperature_range = color_temperature_range
