@@ -46,6 +46,7 @@ from .nl_ltpdu import (
 from .nl_ltpdu_v3 import (
     EFFECT_ID_MAX,
     LtpduV3Session,
+    NativeSessionError,
     _parse_effect,
     build_effect_v2,
     device_capabilities,
@@ -154,7 +155,7 @@ class NanoleafLtpduCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     Lifecycle:
       - Session is opened (KEX + auth) on the first update.
       - SessionExpiredError → reauth() in-place without re-KEX.
-      - Any other transport error → close session, retry on next tick.
+      - Read transport failure → try one fresh session before reporting failure.
       - Persistent auth failures → raise ConfigEntryAuthFailed to trigger reauth.
     """
 
@@ -180,6 +181,7 @@ class NanoleafLtpduCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._scene_lookup: SceneLookup | None = None
         self._settings_updated_at = 0.0
         self._thread_updated_at = 0.0
+        self._session_lock = asyncio.Lock()
         self._settings_lock = asyncio.Lock()
         self._scene_lock = asyncio.Lock()
 
@@ -208,15 +210,25 @@ class NanoleafLtpduCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.connected = True
         return session
 
-    async def _safe_close(self) -> None:
-        """Close the session without raising."""
+    async def _ensure_session(self) -> Session:
+        """Share a fresh session when a poll and a service call overlap."""
+        async with self._session_lock:
+            if self._session is None:
+                self._session = await self._open_session()
+            return self._session
+
+    async def _safe_close(self, expected: Session | None = None) -> None:
+        """Detach and close the failed session, leaving any replacement alone."""
+        session = self._session
+        if expected is not None and session is not expected:
+            return
         self.connected = False
-        if self._session is not None:
+        self._session = None
+        if session is not None:
             try:
-                await self._session.close()
+                await session.close()
             except Exception:
                 pass
-            self._session = None
 
     async def _refresh_device_info(self) -> None:
         """Refresh metadata and the optional feature profile."""
@@ -404,7 +416,7 @@ class NanoleafLtpduCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _async_connect(self) -> None:
         """Open a session and read slow-changing data; raise UpdateFailed on failure."""
         try:
-            self._session = await self._open_session()
+            await self._ensure_session()
         except AuthRejectedError as exc:
             # Device reachable but token invalid — re-pairing/onboarding needed.
             self._consecutive_auth_failures += 1
@@ -435,34 +447,49 @@ class NanoleafLtpduCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._session is None:
             await self._async_connect()
 
-        async def _query() -> tuple[dict[str, Any], bytes]:
-            assert self._session is not None
-            light = await self._session.query_light_state(timeout=10.0)
-            current_scene = await self._session.get_current_scene(timeout=10.0)
+        async def _query(session: Session) -> tuple[dict[str, Any], bytes]:
+            light = await session.query_light_state(timeout=10.0)
+            current_scene = await session.get_current_scene(timeout=10.0)
             return light, current_scene
 
+        session = self._session
+        assert session is not None
         self._light_written = {}
         try:
-            light, current_scene = await _query()
+            light, current_scene = await _query(session)
         except SessionExpiredError:
             _LOGGER.debug("Session expired, attempting reauth")
             try:
-                await self._session.reauth()
-                light, current_scene = await _query()
+                await session.reauth()
+                light, current_scene = await _query(session)
             except EndpointStatusError as exc:
                 # The reauthenticated session is healthy; the device rejected one endpoint.
                 raise UpdateFailed(_rejected_message(exc)) from exc
             except Exception as exc:
                 _LOGGER.warning("Reauth failed: %s — will reconnect", exc)
-                await self._safe_close()
+                await self._safe_close(session)
                 raise UpdateFailed("Reauth failed, will reconnect") from exc
         except EndpointStatusError as exc:
             # The device answered, so the session is healthy. Reconnecting would not
             # help and only churns CoAP contexts; keep the session for the next poll.
             raise UpdateFailed(_rejected_message(exc)) from exc
+        except (OSError, NativeSessionError) as exc:
+            _LOGGER.debug("Read failed: %s — reconnecting once", exc)
+            await self._safe_close(session)
+            try:
+                # Keep the last known metadata and repeat only the reads.
+                session = await self._ensure_session()
+                light, current_scene = await _query(session)
+            except EndpointStatusError as retry_error:
+                raise UpdateFailed(_rejected_message(retry_error)) from retry_error
+            except Exception as retry_error:
+                await self._safe_close(session)
+                raise UpdateFailed(
+                    f"Connection lost after read retry: {retry_error}"
+                ) from retry_error
         except Exception as exc:
             _LOGGER.debug("Query failed: %s — will reconnect", exc)
-            await self._safe_close()
+            await self._safe_close(session)
             raise UpdateFailed(f"Connection lost: {exc}") from exc
 
         if monotonic() - self._thread_updated_at >= _THREAD_INTERVAL and any(
@@ -531,22 +558,21 @@ class NanoleafLtpduCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         Raises HomeAssistantError on unrecoverable failure so the caller
         never needs to touch _session directly.
         """
-        if self._session is None:
-            try:
-                self._session = await self._open_session()
-            except Exception as exc:
-                raise HomeAssistantError(f"Device unavailable: {exc}") from exc
+        try:
+            session = await self._ensure_session()
+        except Exception as exc:
+            raise HomeAssistantError(f"Device unavailable: {exc}") from exc
 
         try:
-            return await action(self._session)
+            return await action(session)
         except SessionExpiredError:
             try:
-                await self._session.reauth()
-                return await action(self._session)
+                await session.reauth()
+                return await action(session)
             except EndpointStatusError as exc:
                 raise HomeAssistantError(f"Command rejected: {exc}") from exc
             except Exception as exc:
-                await self._safe_close()
+                await self._safe_close(session)
                 raise HomeAssistantError(f"Session error: {exc}") from exc
         except EndpointStatusError as exc:
             # The device rejected this command but the session itself is fine.
@@ -554,7 +580,7 @@ class NanoleafLtpduCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except HomeAssistantError:
             raise
         except Exception as exc:
-            await self._safe_close()
+            await self._safe_close(session)
             raise HomeAssistantError(f"Command failed: {exc}") from exc
 
     def _require_feature(self, feature: str) -> None:

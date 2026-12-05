@@ -128,3 +128,37 @@ async def test_real_task_cancellation_during_auth_closes_without_fallback(factor
         await task
     assert factory.modern.instances[0].closed
     assert not factory.legacy.instances
+
+
+
+@pytest.mark.asyncio
+async def test_saved_native_token_reopens_after_auth_timeout(factory, monkeypatch):
+    from nl_ltpdu_v3 import _CREDENTIAL_PREFIX
+
+    original_auth = factory.modern.auth
+
+    async def first_auth_times_out(self, token, timeout):  # noqa: ASYNC109 -- backend API
+        if len(factory.modern.instances) == 1:
+            raise TimeoutError("no challenge reply")
+        await original_auth(self, token, timeout=timeout)
+
+    monkeypatch.setattr(factory.modern, "auth", first_auth_times_out)
+    token = _CREDENTIAL_PREFIX + b"test"
+    session = await factory.module.connect_session("::1", 12566, token=token)
+    assert len(factory.modern.instances) == 2
+    assert factory.modern.instances[0].closed
+    assert session.token == token
+    assert not factory.legacy.instances
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [OSError, RuntimeError])
+async def test_saved_native_token_never_falls_back_to_legacy(factory, error_type):
+    from nl_ltpdu_v3 import _CREDENTIAL_PREFIX
+
+    factory.modern.auth_error = error_type("failed")
+    with pytest.raises(RuntimeError, match="failed"):
+        await factory.module.connect_session("::1", 12566, token=_CREDENTIAL_PREFIX + b"test")
+    assert len(factory.modern.instances) == (3 if error_type is OSError else 1)
+    assert all(instance.closed for instance in factory.modern.instances)
+    assert not factory.legacy.instances

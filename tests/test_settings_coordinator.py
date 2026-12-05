@@ -15,6 +15,7 @@ import pytest
 def settings(ha_modules):
     cls = ha_modules.coordinator.NanoleafLtpduCoordinator
     coordinator = cls.__new__(cls)
+    coordinator._session_lock = asyncio.Lock()
     coordinator.hass = SimpleNamespace(
         config=SimpleNamespace(
             latitude=59.437,
@@ -433,13 +434,51 @@ async def test_poll_endpoint_rejection_keeps_session_and_next_poll_reuses_it(set
     assert coordinator._session is device
 
 
-async def test_poll_transport_failure_still_closes_session(settings, ha_modules):
+@pytest.mark.parametrize("method", ["query_light_state", "get_current_scene"])
+async def test_poll_transport_failure_retries_reads_on_a_fresh_session(settings, ha_modules, method):
+    coordinator, device = settings
+    fresh = SimpleNamespace(
+        query_light_state=AsyncMock(return_value={"power": False}),
+        get_current_scene=AsyncMock(return_value=b"new"),
+    )
+    getattr(device, method).side_effect = TimeoutError("no reply")
+    coordinator._open_session = AsyncMock(return_value=fresh)
+    coordinator._refresh_static_data = AsyncMock()
+    coordinator._thread_updated_at = coordinator._settings_updated_at = ha_modules.coordinator.monotonic()
+    result = await coordinator._async_update_data()
+    device.close.assert_awaited_once()
+    coordinator._open_session.assert_awaited_once()
+    coordinator._refresh_static_data.assert_not_awaited()
+    fresh.query_light_state.assert_awaited_once()
+    fresh.get_current_scene.assert_awaited_once()
+    assert result["light"] == {"power": False}
+    assert result["current_scene"] == b"new"
+    assert result["device"] == coordinator.data["device"]
+
+
+async def test_poll_transport_failure_closes_both_sessions_on_sustained_outage(settings, ha_modules):
     coordinator, device = settings
     device.query_light_state.side_effect = OSError("network down")
-    with pytest.raises(ha_modules.coordinator.UpdateFailed, match="Connection lost"):
+    fresh = SimpleNamespace(
+        query_light_state=AsyncMock(side_effect=TimeoutError("still down")), close=AsyncMock()
+    )
+    coordinator._open_session = AsyncMock(return_value=fresh)
+    with pytest.raises(ha_modules.coordinator.UpdateFailed, match="Connection lost after read retry"):
         await coordinator._async_update_data()
+    coordinator._open_session.assert_awaited_once()
     device.close.assert_awaited_once()
+    fresh.close.assert_awaited_once()
     assert coordinator._session is None
+
+
+async def test_command_timeout_does_not_replay_the_command(settings, ha_modules):
+    coordinator, device = settings
+    command = AsyncMock(side_effect=TimeoutError("no acknowledgement"))
+    coordinator._open_session = AsyncMock()
+    with pytest.raises(ha_modules.coordinator.HomeAssistantError, match="Command failed"):
+        await coordinator.async_service_call(command)
+    command.assert_awaited_once_with(device)
+    coordinator._open_session.assert_not_awaited()
 
 
 async def test_poll_endpoint_rejection_after_reauth_keeps_session(settings, ha_modules):

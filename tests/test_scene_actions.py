@@ -25,6 +25,7 @@ def _write_catalogue(path: Path, name: str, palette: str) -> None:
 def scenes(factory, ha_modules, tmp_path):
     cls = ha_modules.coordinator.NanoleafLtpduCoordinator
     coordinator = cls.__new__(cls)
+    coordinator._session_lock = asyncio.Lock()
     coordinator.config_entry = SimpleNamespace(data={"model": "NL45"})
     coordinator.hass = SimpleNamespace(
         config=SimpleNamespace(config_dir=str(tmp_path)),
