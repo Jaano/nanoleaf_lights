@@ -14,7 +14,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 import nl_ltpdu
-from nl_ltpdu import AuthRejectedError, SessionExpiredError
+from nl_ltpdu import AuthRejectedError, LtpduSession, LtpduTimeoutError, SessionExpiredError
 from nl_ltpdu_v3 import (
     N512,
     LtpduV3Session,
@@ -439,3 +439,17 @@ async def test_kex_names_transport_and_skips_default_probing(monkeypatch):
     with pytest.raises(ValueError, match="TLV buffer too short"):
         await nl_ltpdu.LtpduSession.kex("::1", 5683)
     create.assert_awaited_once_with(transports=nl_ltpdu._COAP_TRANSPORTS)
+
+
+@pytest.mark.parametrize("operation", ["get_ltpdu", "send_ltpdu", "observe_ltpdu"])
+async def test_legacy_timeout_is_typed_and_corrupts_the_cipher(operation):
+    pending = asyncio.get_running_loop().create_future()
+    coap = SimpleNamespace(request=lambda *args, **kwargs: SimpleNamespace(response=pending))
+    session = LtpduSession("fd00::1", 5683, coap, SimpleNamespace(update=lambda data: data))
+    with pytest.raises(LtpduTimeoutError, match=f"{operation} timed out") as caught:
+	await getattr(session, operation)(b"payload", timeout=0.01)
+    # Session recovery catches it as a timeout; config-flow callers still see a RuntimeError.
+    assert isinstance(caught.value, TimeoutError)
+    assert isinstance(caught.value, RuntimeError)
+    assert session._cipher_corrupted
+    pending.cancel()

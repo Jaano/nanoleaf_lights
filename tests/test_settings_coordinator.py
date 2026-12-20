@@ -10,12 +10,19 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from nl_ltpdu import LtpduTimeoutError
+
 
 @pytest.fixture
 def settings(ha_modules):
     cls = ha_modules.coordinator.NanoleafLtpduCoordinator
     coordinator = cls.__new__(cls)
     coordinator._session_lock = asyncio.Lock()
+    coordinator.name = "nanoleaf_lights test"
+    coordinator.read_retries = 0
+    coordinator.read_recoveries = 0
+    coordinator._consecutive_auth_failures = 0
+    coordinator._AUTH_FAILURE_THRESHOLD = 3
     coordinator.hass = SimpleNamespace(
         config=SimpleNamespace(
             latitude=59.437,
@@ -435,16 +442,20 @@ async def test_poll_endpoint_rejection_keeps_session_and_next_poll_reuses_it(set
 
 
 @pytest.mark.parametrize("method", ["query_light_state", "get_current_scene"])
-@pytest.mark.parametrize("invalid_session", [False, True])
+@pytest.mark.parametrize("failure", ["v3_timeout", "legacy_timeout", "invalid_session"])
 async def test_poll_transport_failure_retries_reads_on_a_fresh_session(
-    settings, ha_modules, method, invalid_session
+    settings, ha_modules, method, failure
 ):
     coordinator, device = settings
     fresh = SimpleNamespace(
         query_light_state=AsyncMock(return_value={"power": False}),
         get_current_scene=AsyncMock(return_value=b"new"),
     )
-    error_type = ha_modules.coordinator.NativeSessionError if invalid_session else TimeoutError
+    error_type = {
+	"v3_timeout": TimeoutError,
+	"legacy_timeout": LtpduTimeoutError,
+	"invalid_session": ha_modules.coordinator.NativeSessionError,
+    }[failure]
     getattr(device, method).side_effect = error_type("failed read")
     coordinator._open_session = AsyncMock(return_value=fresh)
     coordinator._refresh_static_data = AsyncMock()
@@ -458,6 +469,40 @@ async def test_poll_transport_failure_retries_reads_on_a_fresh_session(
     assert result["light"] == {"power": False}
     assert result["current_scene"] == b"new"
     assert result["device"] == coordinator.data["device"]
+    assert (coordinator.read_retries, coordinator.read_recoveries) == (1, 1)
+
+
+async def test_poll_legacy_failure_that_is_not_a_timeout_does_not_retry(settings, ha_modules):
+    coordinator, device = settings
+    device.query_light_state.side_effect = RuntimeError("get_ltpdu GET returned 5.03")
+    coordinator._open_session = AsyncMock()
+    with pytest.raises(ha_modules.coordinator.UpdateFailed, match=r"^Connection lost: get_ltpdu"):
+	await coordinator._async_update_data()
+    device.close.assert_awaited_once()
+    coordinator._open_session.assert_not_awaited()
+    assert coordinator.read_retries == 0
+
+
+@pytest.mark.parametrize(("earlier_rejections", "expected"), [(0, "UpdateFailed"), (2, "auth")])
+async def test_poll_retry_token_rejection_counts_towards_reauth(
+    settings, ha_modules, earlier_rejections, expected
+):
+    coordinator, device = settings
+    coordinator._consecutive_auth_failures = earlier_rejections
+    device.query_light_state.side_effect = TimeoutError("no reply")
+    coordinator._open_session = AsyncMock(
+	side_effect=ha_modules.coordinator.AuthRejectedError("token rejected")
+    )
+    error = {
+	"UpdateFailed": ha_modules.coordinator.UpdateFailed,
+	"auth": ha_modules.coordinator.ConfigEntryAuthFailed,
+    }[expected]
+    with pytest.raises(error, match="Token rejected"):
+	await coordinator._async_update_data()
+    device.close.assert_awaited_once()
+    assert coordinator._consecutive_auth_failures == earlier_rejections + 1
+    assert coordinator._session is None
+    assert (coordinator.read_retries, coordinator.read_recoveries) == (1, 0)
 
 
 async def test_poll_transport_failure_closes_both_sessions_on_sustained_outage(settings, ha_modules):
@@ -473,6 +518,7 @@ async def test_poll_transport_failure_closes_both_sessions_on_sustained_outage(s
     device.close.assert_awaited_once()
     fresh.close.assert_awaited_once()
     assert coordinator._session is None
+    assert (coordinator.read_retries, coordinator.read_recoveries) == (1, 0)
 
 
 async def test_poll_reconnect_and_light_command_share_one_fresh_session(settings, ha_modules):

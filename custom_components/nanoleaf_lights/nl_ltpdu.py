@@ -578,6 +578,14 @@ class AuthRejectedError(RuntimeError):
     """The device rejected the stored access token (re-pairing required)."""
 
 
+class LtpduTimeoutError(RuntimeError, TimeoutError):
+    """An LTPDU exchange timed out and left the session cipher unusable.
+
+    Subclasses TimeoutError so session recovery treats it like any other transport
+    timeout, and RuntimeError so existing ``except RuntimeError`` callers still match.
+    """
+
+
 class EndpointStatusError(RuntimeError):
     """The device answered, but rejected one endpoint with a non-zero status.
 
@@ -1011,7 +1019,7 @@ class LtpduSession:
         Raises:
             SessionExpiredError if the device signals session invalidation
                 — call reauth() and retry.
-            RuntimeError on CoAP error or timeout.
+	    LtpduTimeoutError on timeout; RuntimeError on other CoAP errors.
         """
         async with self._lock:
             if self._cipher_corrupted:
@@ -1026,7 +1034,7 @@ class LtpduSession:
                 )
             except (TimeoutError, asyncio.TimeoutError) as e:
                 self._cipher_corrupted = True
-                raise RuntimeError(f"send_ltpdu timed out after {timeout}s") from e
+		raise LtpduTimeoutError(f"send_ltpdu timed out after {timeout}s") from e
             if not response.code.is_successful():
                 raise RuntimeError(f"send_ltpdu POST returned {response.code}")
             raw = response.payload
@@ -1058,7 +1066,7 @@ class LtpduSession:
         Raises:
             SessionExpiredError if the device signals session invalidation
                 — call reauth() and retry.
-            RuntimeError on CoAP error or timeout.
+	    LtpduTimeoutError on timeout; RuntimeError on other CoAP errors.
         """
         async with self._lock:
             if self._cipher_corrupted:
@@ -1073,7 +1081,7 @@ class LtpduSession:
                 )
             except (TimeoutError, asyncio.TimeoutError) as e:
                 self._cipher_corrupted = True
-                raise RuntimeError(f"get_ltpdu timed out after {timeout}s") from e
+		raise LtpduTimeoutError(f"get_ltpdu timed out after {timeout}s") from e
             if not response.code.is_successful():
                 raise RuntimeError(f"get_ltpdu GET returned {response.code}")
             raw = response.payload
@@ -1134,7 +1142,7 @@ class LtpduSession:
             response = await asyncio.wait_for(req.response, timeout=timeout)
         except (TimeoutError, asyncio.TimeoutError) as e:
             self._cipher_corrupted = True
-            raise RuntimeError(f"observe_ltpdu timed out after {timeout}s") from e
+	    raise LtpduTimeoutError(f"observe_ltpdu timed out after {timeout}s") from e
         if not response.code.is_successful():
             raise RuntimeError(f"observe_ltpdu GET returned {response.code}")
         raw = response.payload

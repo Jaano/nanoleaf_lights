@@ -155,7 +155,8 @@ class NanoleafLtpduCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     Lifecycle:
       - Session is opened (KEX + auth) on the first update.
       - SessionExpiredError → reauth() in-place without re-KEX.
-      - Read transport failure → try one fresh session before reporting failure.
+      - State/scene read transport failure (timeout or socket error, either
+	protocol) → close the session and retry the reads once on a fresh one.
       - Persistent auth failures → raise ConfigEntryAuthFailed to trigger reauth.
     """
 
@@ -182,6 +183,9 @@ class NanoleafLtpduCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._settings_updated_at = 0.0
         self._thread_updated_at = 0.0
         self._session_lock = asyncio.Lock()
+	# Poll reads retried on a fresh session, and how many of those recovered.
+	self.read_retries = 0
+	self.read_recoveries = 0
         self._settings_lock = asyncio.Lock()
         self._scene_lock = asyncio.Lock()
 
@@ -413,10 +417,10 @@ class NanoleafLtpduCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Unreachable: the last rejection raises ConfigEntryAuthFailed.
         raise UpdateFailed("Token rejected repeatedly")
 
-    async def _async_connect(self) -> None:
-        """Open a session and read slow-changing data; raise UpdateFailed on failure."""
+    async def _connect_session(self) -> Session:
+	"""Open or share a session; map a token rejection onto HA's reauth path."""
         try:
-            await self._ensure_session()
+	    session = await self._ensure_session()
         except AuthRejectedError as exc:
             # Device reachable but token invalid — re-pairing/onboarding needed.
             self._consecutive_auth_failures += 1
@@ -430,6 +434,11 @@ class NanoleafLtpduCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception as exc:
             raise UpdateFailed(f"Cannot open session: {exc}") from exc
         self._consecutive_auth_failures = 0
+	return session
+
+    async def _async_connect(self) -> None:
+	"""Open a session and read slow-changing data; raise UpdateFailed on failure."""
+	await self._connect_session()
         # Populate static data right after a fresh connection.
         try:
             await self._refresh_static_data()
@@ -474,11 +483,14 @@ class NanoleafLtpduCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # help and only churns CoAP contexts; keep the session for the next poll.
             raise UpdateFailed(_rejected_message(exc)) from exc
         except (OSError, NativeSessionError) as exc:
+	    # TimeoutError is an OSError, so this covers v3 and legacy LtpduTimeoutError.
+	    self.read_retries += 1
             _LOGGER.debug("Read failed: %s — reconnecting once", exc)
             await self._safe_close(session)
+	    # Keep the last known metadata and repeat only the reads. A token
+	    # rejection here counts towards reauth exactly as on a normal connect.
+	    session = await self._connect_session()
             try:
-                # Keep the last known metadata and repeat only the reads.
-                session = await self._ensure_session()
                 light, current_scene = await _query(session)
             except EndpointStatusError as retry_error:
                 raise UpdateFailed(_rejected_message(retry_error)) from retry_error
@@ -487,6 +499,14 @@ class NanoleafLtpduCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 raise UpdateFailed(
                     f"Connection lost after read retry: {retry_error}"
                 ) from retry_error
+	    self.read_recoveries += 1
+	    _LOGGER.info(
+		"%s: read recovered on a fresh session after %s (%d of %d retries recovered)",
+		self.name,
+		exc,
+		self.read_recoveries,
+		self.read_retries,
+	    )
         except Exception as exc:
             _LOGGER.debug("Query failed: %s — will reconnect", exc)
             await self._safe_close(session)
