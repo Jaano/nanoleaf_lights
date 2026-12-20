@@ -1229,6 +1229,11 @@ class V3Controls:
 _ENDPOINTS = {"nlsecure": 1, "nlltpdu": 2, "nlevents": 3, "nlidentify": 4, "nlinfo": 5}
 _CREDENTIAL_PREFIX = b"NLV3\x01"
 
+
+class NativeSessionError(RuntimeError):
+    """The device rejected the secure session used for a native exchange."""
+
+
 # Seconds before an unanswered request is resent.
 _SECURE_RETRANSMIT_AFTER = 15.0
 _RETRANSMIT_AFTER = 5.0
@@ -1390,6 +1395,8 @@ class LtpduV3Session(V3Controls):
         status, data, client_id = await self._exchange(endpoint, payload, timeout=timeout)
         if status == 3:
             raise AuthRejectedError("LTPDUv3 credentials rejected")
+        if status == 2 and endpoint == "nlltpdu":
+            raise NativeSessionError(f"LTPDUv3 {endpoint} returned status {status}")
         if status not in (0, 1):
             raise RuntimeError(f"LTPDUv3 {endpoint} returned status {status}")
         self._client_id = client_id
