@@ -447,7 +447,7 @@ async def test_legacy_timeout_is_typed_and_corrupts_the_cipher(operation):
     coap = SimpleNamespace(request=lambda *args, **kwargs: SimpleNamespace(response=pending))
     session = LtpduSession("fd00::1", 5683, coap, SimpleNamespace(update=lambda data: data))
     with pytest.raises(LtpduTimeoutError, match=f"{operation} timed out") as caught:
-	await getattr(session, operation)(b"payload", timeout=0.01)
+        await getattr(session, operation)(b"payload", timeout=0.01)
     # Session recovery catches it as a timeout; config-flow callers still see a RuntimeError.
     assert isinstance(caught.value, TimeoutError)
     assert isinstance(caught.value, RuntimeError)

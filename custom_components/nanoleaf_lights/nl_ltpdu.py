@@ -1019,7 +1019,7 @@ class LtpduSession:
         Raises:
             SessionExpiredError if the device signals session invalidation
                 — call reauth() and retry.
-	    LtpduTimeoutError on timeout; RuntimeError on other CoAP errors.
+            LtpduTimeoutError on timeout; RuntimeError on other CoAP errors.
         """
         async with self._lock:
             if self._cipher_corrupted:
@@ -1034,7 +1034,7 @@ class LtpduSession:
                 )
             except (TimeoutError, asyncio.TimeoutError) as e:
                 self._cipher_corrupted = True
-		raise LtpduTimeoutError(f"send_ltpdu timed out after {timeout}s") from e
+                raise LtpduTimeoutError(f"send_ltpdu timed out after {timeout}s") from e
             if not response.code.is_successful():
                 raise RuntimeError(f"send_ltpdu POST returned {response.code}")
             raw = response.payload
@@ -1066,7 +1066,7 @@ class LtpduSession:
         Raises:
             SessionExpiredError if the device signals session invalidation
                 — call reauth() and retry.
-	    LtpduTimeoutError on timeout; RuntimeError on other CoAP errors.
+            LtpduTimeoutError on timeout; RuntimeError on other CoAP errors.
         """
         async with self._lock:
             if self._cipher_corrupted:
@@ -1081,7 +1081,7 @@ class LtpduSession:
                 )
             except (TimeoutError, asyncio.TimeoutError) as e:
                 self._cipher_corrupted = True
-		raise LtpduTimeoutError(f"get_ltpdu timed out after {timeout}s") from e
+                raise LtpduTimeoutError(f"get_ltpdu timed out after {timeout}s") from e
             if not response.code.is_successful():
                 raise RuntimeError(f"get_ltpdu GET returned {response.code}")
             raw = response.payload
@@ -1142,7 +1142,7 @@ class LtpduSession:
             response = await asyncio.wait_for(req.response, timeout=timeout)
         except (TimeoutError, asyncio.TimeoutError) as e:
             self._cipher_corrupted = True
-	    raise LtpduTimeoutError(f"observe_ltpdu timed out after {timeout}s") from e
+            raise LtpduTimeoutError(f"observe_ltpdu timed out after {timeout}s") from e
         if not response.code.is_successful():
             raise RuntimeError(f"observe_ltpdu GET returned {response.code}")
         raw = response.payload

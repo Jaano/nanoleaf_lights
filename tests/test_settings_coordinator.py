@@ -452,9 +452,9 @@ async def test_poll_transport_failure_retries_reads_on_a_fresh_session(
         get_current_scene=AsyncMock(return_value=b"new"),
     )
     error_type = {
-	"v3_timeout": TimeoutError,
-	"legacy_timeout": LtpduTimeoutError,
-	"invalid_session": ha_modules.coordinator.NativeSessionError,
+        "v3_timeout": TimeoutError,
+        "legacy_timeout": LtpduTimeoutError,
+        "invalid_session": ha_modules.coordinator.NativeSessionError,
     }[failure]
     getattr(device, method).side_effect = error_type("failed read")
     coordinator._open_session = AsyncMock(return_value=fresh)
@@ -477,7 +477,7 @@ async def test_poll_legacy_failure_that_is_not_a_timeout_does_not_retry(settings
     device.query_light_state.side_effect = RuntimeError("get_ltpdu GET returned 5.03")
     coordinator._open_session = AsyncMock()
     with pytest.raises(ha_modules.coordinator.UpdateFailed, match=r"^Connection lost: get_ltpdu"):
-	await coordinator._async_update_data()
+        await coordinator._async_update_data()
     device.close.assert_awaited_once()
     coordinator._open_session.assert_not_awaited()
     assert coordinator.read_retries == 0
@@ -491,14 +491,14 @@ async def test_poll_retry_token_rejection_counts_towards_reauth(
     coordinator._consecutive_auth_failures = earlier_rejections
     device.query_light_state.side_effect = TimeoutError("no reply")
     coordinator._open_session = AsyncMock(
-	side_effect=ha_modules.coordinator.AuthRejectedError("token rejected")
+        side_effect=ha_modules.coordinator.AuthRejectedError("token rejected")
     )
     error = {
-	"UpdateFailed": ha_modules.coordinator.UpdateFailed,
-	"auth": ha_modules.coordinator.ConfigEntryAuthFailed,
+        "UpdateFailed": ha_modules.coordinator.UpdateFailed,
+        "auth": ha_modules.coordinator.ConfigEntryAuthFailed,
     }[expected]
     with pytest.raises(error, match="Token rejected"):
-	await coordinator._async_update_data()
+        await coordinator._async_update_data()
     device.close.assert_awaited_once()
     assert coordinator._consecutive_auth_failures == earlier_rejections + 1
     assert coordinator._session is None
